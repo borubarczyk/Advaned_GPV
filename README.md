@@ -26,6 +26,9 @@ powershell.exe -ExecutionPolicy Bypass -File .\GPO-Explorer.ps1
 .\GPO-Explorer.ps1 -List
 .\GPO-Explorer.ps1 -Find WUServer
 
+# szukanie po nazwie wśród wszystkich zasad ADMX, także nieskonfigurowanych
+.\GPO-Explorer.ps1 -FindPolicy "Automatic Updates"
+
 # bez domeny: kopia zapasowa GPMC albo skopiowany folder Policies
 .\GPO-Explorer.ps1 -Gui -Path D:\KopieGPO
 ```
@@ -46,6 +49,7 @@ GUID może być w klamrach i bez, bez myślników, we fragmencie, w ścieżce SY
 | Linki, Uprawnienia, Pliki SYSVOL | OU, domena i lokacje; prawa na tożsamość; każdy plik z informacją, czy został odczytany |
 | Porównaj z innym | różnice ustawień dwóch GPO |
 | Cała domena | wszystkie GPO, szukanie tekstu we wszystkich ustawieniach, kontrola wszystkich GPO |
+| Zasady ADMX | każda zasada z szablonów, także nieskonfigurowana, z listą GPO, które ją ustawiają |
 
 Odczytywane są: szablony administracyjne, zabezpieczenia, inspekcja, preferencje z filtrowaniem elementów, skrypty, przekierowanie folderów, reguły zapory, AppLocker, instalacja oprogramowania i drukarki wdrożone. Pliki w innych formatach są na liście z oznaczeniem „Bez analizy”.
 
@@ -56,6 +60,9 @@ Skróty: `Ctrl+K` szukaj, `Ctrl+G` pole GUID, `Ctrl+F` filtr, `Ctrl+L` dziennik,
 - Linki są sprawdzane w jednej domenie i w lokacjach. Linków z innych domen lasu program nie widzi.
 - Program pokazuje zawartość GPO, a nie wynik na konkretnym komputerze (do tego służy `gpresult`).
 - Nazwy ustawień są w języku systemu, jeśli są dla niego pliki ADML; inaczej po angielsku.
+
+- Pełne nazwy opcji zabezpieczeń pochodzą z systemu, na którym działa program. Gdy system ich nie podaje, nazwa jest po angielsku. Szukanie po angielskiej nazwie działa zawsze dla opcji z wbudowanej listy.
+- „Nie wiadomo” w katalogu zasad oznacza, że części GPO nie udało się odczytać.
 
 ## Co zapisuje
 

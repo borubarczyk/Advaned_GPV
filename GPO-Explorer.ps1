@@ -15,6 +15,8 @@
     Wypisuje wszystkie GPO.
 .PARAMETER Find
     Szuka tekstu w ustawieniach wszystkich GPO.
+.PARAMETER FindPolicy
+    Szuka po nazwie wśród wszystkich zasad z szablonów ADMX, także nieskonfigurowanych, i pokazuje, które GPO je ustawiają.
 .PARAMETER Path
     Praca bez domeny: kopia zapasowa GPMC, folder jednego GPO albo skopiowany folder Policies.
 .PARAMETER HtmlReport
@@ -50,6 +52,7 @@ param(
     [switch]$Gui,
     [switch]$List,
     [string]$Find = '',
+    [string]$FindPolicy = '',
     [string]$Path = '',
     [string]$HtmlReport = '',
     [string]$JsonReport = '',
@@ -60,7 +63,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:AppVersion = '1.0'
+$script:AppVersion = '1.1'
 
 #region Silnik odczytu GPO (tylko odczyt: LDAP i pliki SYSVOL; bez RSAT)
 # Cały silnik jest jednym blokiem skryptu: ten sam kod działa w konsoli i w wątku roboczym okna.
@@ -429,6 +432,7 @@ $script:EngineSource = {
     }
 
     function Add-AdmxRef([hashtable]$Table, [string]$Key, $Ref) {
+        [void]$Ref.Policy.Keys.Add(($Key -replace '\|', ' ! '))
         $k = $Key.ToLowerInvariant()
         if (-not $Table.ContainsKey($k)) { $Table[$k] = New-Object System.Collections.ArrayList }
         [void]$Table[$k].Add($Ref)
@@ -444,7 +448,7 @@ $script:EngineSource = {
         }
         $key = "$Path|$Language"
         if ($script:Admx -and $script:Admx.Key -eq $key) { return }
-        $script:Admx = @{ Key = $key; Path = $Path; Values = @{}; Lists = @{}; Cats = @{}; Errors = New-Object System.Collections.ArrayList; Languages = @(@($Language, (Get-UICulture).Name, 'en-US') | Where-Object { $_ } | Select-Object -Unique) }
+        $script:Admx = @{ Key = $key; Path = $Path; Values = @{}; Lists = @{}; Cats = @{}; Policies = New-Object System.Collections.ArrayList; Catalog = $null; Errors = New-Object System.Collections.ArrayList; Languages = @(@($Language, (Get-UICulture).Name, 'en-US') | Where-Object { $_ } | Select-Object -Unique) }
         if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
         $files = @(Get-ChildItem -LiteralPath $Path -Filter '*.admx' -File)
         $n = 0
@@ -477,8 +481,9 @@ $script:EngineSource = {
             if ($p.LocalName -ne 'policy') { continue }
             $parent = Get-XmlChild $p 'parentCategory'
             $pol = @{ File = $a; Id = $p.GetAttribute('name'); Class = $p.GetAttribute('class'); Display = $p.GetAttribute('displayName'); Explain = $p.GetAttribute('explainText'); Presentation = $p.GetAttribute('presentation')
-                Category = $(if ($parent) { Get-AdmxRefKey $a $parent.GetAttribute('ref') } else { '' }); On = Get-AdmxValue (Get-XmlChild $p 'enabledValue'); Off = Get-AdmxValue (Get-XmlChild $p 'disabledValue')
+                Category = $(if ($parent) { Get-AdmxRefKey $a $parent.GetAttribute('ref') } else { '' }); On = Get-AdmxValue (Get-XmlChild $p 'enabledValue'); Off = Get-AdmxValue (Get-XmlChild $p 'disabledValue'); Keys = New-Object System.Collections.ArrayList
             }
+            [void]$script:Admx.Policies.Add($pol)
             $key = $p.GetAttribute('key')
             if ($p.GetAttribute('valueName')) { Add-AdmxRef $script:Admx.Values "$key|$($p.GetAttribute('valueName'))" @{ Policy = $pol; Role = 'main' } }
             foreach ($side in 'enabledList', 'disabledList') {
@@ -569,11 +574,50 @@ $script:EngineSource = {
         }
         return '{0}: {1}' -f $label, $value
     }
+
+    function Get-AdmxCatalog {
+        # Wszystkie zasady z szablonów, także nieustawione w żadnym GPO (teksty wczytywane raz)
+        if ($null -eq $script:Admx.Catalog) {
+            $n = 0; $total = $script:Admx.Policies.Count
+            $script:Admx.Catalog = @(foreach ($p in $script:Admx.Policies) {
+                    $n++
+                    if ($n % 200 -eq 1) { Set-EngineStatus "Wczytywanie nazw zasad… $n/$total" }
+                    $scopes = switch ($p.Class) { 'Machine' { 'Komputer' } 'User' { 'Użytkownik' } default { 'Komputer', 'Użytkownik' } }
+                    $name = Get-AdmxString $p.File $p.Display
+                    $cat = Get-AdmxCategoryPath $p.Category
+                    $keys = @($p.Keys | Select-Object -Unique) -join "`n"
+                    foreach ($s in $scopes) {
+                        [pscustomobject]@{ Name = $name; Scope = $s; Category = $cat; Registry = $keys; Id = "$($p.File.Namespace):$($p.Id)"; File = $p.File.File.Name; Explain = (Get-AdmxString $p.File $p.Explain) }
+                    }
+                })
+        }
+        return $script:Admx.Catalog
+    }
+
+    function Find-AdmxPolicy {
+        # Zasady pasujące do tekstu i GPO, które je ustawiają. $Details - odczytane GPO, $Complete - czy udało się odczytać wszystkie
+        param([string]$Text, $Details, [bool]$Complete = $true)
+        $used = @{}
+        foreach ($d in $Details) {
+            foreach ($s in $d.Settings) {
+                if (-not $s.PolicyId) { continue }
+                $k = "$($s.Scope)|$($s.PolicyId)"
+                if (-not $used.ContainsKey($k)) { $used[$k] = New-Object System.Collections.ArrayList }
+                [void]$used[$k].Add([pscustomobject]@{ Gpo = $d.Name; Guid = $d.Guid; Folder = $d.Folder; State = $s.State; Value = $s.Value })
+            }
+        }
+        foreach ($p in @(Get-AdmxCatalog)) {
+            if (-not (Test-TextMatch "$($p.Name) $($p.Category) $($p.Registry) $($p.Id)" $Text)) { continue }
+            $by = @(if ($used.ContainsKey("$($p.Scope)|$($p.Id)")) { $used["$($p.Scope)|$($p.Id)"] })
+            $state = if ($by.Count) { "Ustawiona ($($by.Count))" } elseif ($Complete) { 'Nieskonfigurowana' } else { 'Nie wiadomo' }
+            [pscustomobject]@{ Name = $p.Name; Scope = $p.Scope; Category = $p.Category; State = $state; Gpos = $by; Registry = $p.Registry; File = $p.File; Explain = $p.Explain }
+        }
+    }
     #endregion
 
     #region Pliki GPO
-    function New-Setting([string]$Scope, [string]$Category, [string]$Name, [string]$State, [string]$Value, [string]$Raw = '', [string]$Explain = '') {
-        return [pscustomobject]@{ Scope = $Scope; Category = $Category; Name = $Name; State = $State; Value = $Value; Raw = $Raw; Explain = $Explain }
+    function New-Setting([string]$Scope, [string]$Category, [string]$Name, [string]$State, [string]$Value, [string]$Raw = '', [string]$Explain = '', [string]$PolicyId = '') {
+        return [pscustomobject]@{ Scope = $Scope; Category = $Category; Name = $Name; State = $State; Value = $Value; Raw = $Raw; Explain = $Explain; PolicyId = $PolicyId }
     }
 
     function Read-RegistryPol([string]$Path) {
@@ -666,7 +710,7 @@ $script:EngineSource = {
             foreach ($i in $items) { $covered[$i.Index] = $true }
             $values = if ($state -eq 'Włączone') { @($items | Where-Object { $_.Ref.Role -eq 'element' -and -not $_.Record.ClearKey } | ForEach-Object { Format-AdmxElement $_.Ref $_.Record }) } else { @() }
             $raw = @($items | ForEach-Object { Format-RegRecord $_.Record $hive } | Select-Object -Unique)
-            New-Setting $Scope (Get-AdmxCategoryPath $pol.Category) (Get-AdmxString $pol.File $pol.Display) $state ($values -join "`n") ($raw -join "`n") (Get-AdmxString $pol.File $pol.Explain)
+            New-Setting $Scope (Get-AdmxCategoryPath $pol.Category) (Get-AdmxString $pol.File $pol.Display) $state ($values -join "`n") ($raw -join "`n") (Get-AdmxString $pol.File $pol.Explain) "$($pol.File.Namespace):$($pol.Id)"
         }
         for ($n = 0; $n -lt $records.Count; $n++) {
             if ($covered[$n]) { continue }
@@ -734,7 +778,182 @@ $script:EngineSource = {
         SeSecurityPrivilege = 'Zarządzanie dziennikami inspekcji i zabezpieczeń'; SeTcbPrivilege = 'Działanie jako element systemu operacyjnego'; SeChangeNotifyPrivilege = 'Pomijanie sprawdzania przebiegu'
         SeEnableDelegationPrivilege = 'Określanie kont zaufanych w kwestii delegowania'; SeAssignPrimaryTokenPrivilege = 'Zamiana tokenu na poziomie procesu'; SeAuditPrivilege = 'Generowanie zdarzeń inspekcji zabezpieczeń'
         SeCreateTokenPrivilege = 'Tworzenie obiektu tokenu'; SeLockMemoryPrivilege = 'Blokowanie stron w pamięci'; SeIncreaseQuotaPrivilege = 'Dostosowywanie przydziałów pamięci dla procesów'
+        SeCreateGlobalPrivilege = 'Tworzenie obiektów globalnych'; SeCreatePagefilePrivilege = 'Tworzenie pliku stronicowania'; SeCreatePermanentPrivilege = 'Tworzenie trwałych obiektów udostępnionych'
+        SeCreateSymbolicLinkPrivilege = 'Tworzenie łączy symbolicznych'; SeIncreaseBasePriorityPrivilege = 'Zwiększanie priorytetu planowania'; SeIncreaseWorkingSetPrivilege = 'Zwiększanie zestawu roboczego procesu'
+        SeManageVolumePrivilege = 'Wykonywanie zadań konserwacji woluminów'; SeProfileSingleProcessPrivilege = 'Profilowanie pojedynczego procesu'; SeSystemProfilePrivilege = 'Profilowanie wydajności systemu'
+        SeRelabelPrivilege = 'Modyfikowanie etykiety obiektu'; SeSyncAgentPrivilege = 'Synchronizowanie danych usługi katalogowej'; SeSystemEnvironmentPrivilege = 'Modyfikowanie wartości środowiskowych oprogramowania układowego'
+        SeUndockPrivilege = 'Usuwanie komputera ze stacji dokującej'; SeTrustedCredManAccessPrivilege = 'Dostęp do Menedżera poświadczeń jako zaufany obiekt wywołujący'
+        AuditSystemEvents = 'Przeprowadź inspekcję zdarzeń systemowych'; AuditLogonEvents = 'Przeprowadź inspekcję zdarzeń logowania'; AuditObjectAccess = 'Przeprowadź inspekcję dostępu do obiektów'
+        AuditPrivilegeUse = 'Przeprowadź inspekcję użycia uprawnień'; AuditPolicyChange = 'Przeprowadź inspekcję zmian zasad'; AuditAccountManage = 'Przeprowadź inspekcję zarządzania kontami'
+        AuditProcessTracking = 'Przeprowadź inspekcję śledzenia procesów'; AuditDSAccess = 'Przeprowadź inspekcję dostępu do usługi katalogowej'; AuditAccountLogon = 'Przeprowadź inspekcję zdarzeń logowania na kontach'
     }
+
+    #region Opcje zabezpieczeń: pełne nazwy
+    # Najpierw nazwy z tego systemu (te same, które pokazuje edytor zasad, w języku Windows), potem ta tabela.
+    # Zapis: ścieżka = nazwa | rodzaj (b - włączone/wyłączone; 0=...;1=... - lista wartości)
+    $script:SecurityOptionTable = @'
+%L\AuditBaseObjects = Audit: Audit the access of global system objects | b
+%L\FullPrivilegeAuditing = Audit: Audit the use of Backup and Restore privilege | b
+%L\SCENoApplyLegacyAuditPolicy = Audit: Force audit policy subcategory settings (Windows Vista or later) to override audit policy category settings | b
+%L\CrashOnAuditFail = Audit: Shut down system immediately if unable to log security audits | b
+%L\LimitBlankPasswordUse = Accounts: Limit local account use of blank passwords to console logon only | b
+%P\NoConnectedUser = Accounts: Block Microsoft accounts | 0=This policy is disabled;1=Users can't add Microsoft accounts;3=Users can't add or log on with Microsoft accounts
+MACHINE\Software\Policies\Microsoft\Windows NT\DCOM\MachineAccessRestriction = DCOM: Machine Access Restrictions in Security Descriptor Definition Language (SDDL) syntax
+MACHINE\Software\Policies\Microsoft\Windows NT\DCOM\MachineLaunchRestriction = DCOM: Machine Launch Restrictions in Security Descriptor Definition Language (SDDL) syntax
+%P\UndockWithoutLogon = Devices: Allow undock without having to log on | b
+%W\AllocateDASD = Devices: Allowed to format and eject removable media | 0=Administrators;1=Administrators and Power Users;2=Administrators and Interactive Users
+%W\AllocateCDRoms = Devices: Restrict CD-ROM access to locally logged-on user only | b
+%W\AllocateFloppies = Devices: Restrict floppy access to locally logged-on user only | b
+%C\Control\Print\Providers\LanMan Print Services\Servers\AddPrinterDrivers = Devices: Prevent users from installing printer drivers | b
+%L\SubmitControl = Domain controller: Allow server operators to schedule tasks | b
+%C\Services\NTDS\Parameters\LDAPServerIntegrity = Domain controller: LDAP server signing requirements | 1=None;2=Require signing
+%C\Services\NTDS\Parameters\LdapEnforceChannelBinding = Domain controller: LDAP server channel binding token requirements | 0=Never;1=When supported;2=Always
+%N\RefusePasswordChange = Domain controller: Refuse machine account password changes | b
+%N\RequireSignOrSeal = Domain member: Digitally encrypt or sign secure channel data (always) | b
+%N\SealSecureChannel = Domain member: Digitally encrypt secure channel data (when possible) | b
+%N\SignSecureChannel = Domain member: Digitally sign secure channel data (when possible) | b
+%N\DisablePasswordChange = Domain member: Disable machine account password changes | b
+%N\MaximumPasswordAge = Domain member: Maximum machine account password age
+%N\RequireStrongKey = Domain member: Require strong (Windows 2000 or later) session key | b
+%P\DontDisplayLastUserName = Interactive logon: Don't display last signed-in | b
+%P\DontDisplayUserName = Interactive logon: Don't display username at sign-in | b
+%P\DontDisplayLockedUserId = Interactive logon: Display user information when the session is locked | 1=User display name, domain and user names;2=User display name only;3=Do not display user information;4=Domain and user names only
+%P\DisableCAD = Interactive logon: Do not require CTRL+ALT+DEL | b
+%P\MaxDevicePasswordFailedAttempts = Interactive logon: Machine account lockout threshold
+%P\InactivityTimeoutSecs = Interactive logon: Machine inactivity limit
+%P\LegalNoticeText = Interactive logon: Message text for users attempting to log on
+%P\LegalNoticeCaption = Interactive logon: Message title for users attempting to log on
+%W\CachedLogonsCount = Interactive logon: Number of previous logons to cache (in case domain controller is not available)
+%W\PasswordExpiryWarning = Interactive logon: Prompt user to change password before expiration
+%W\ForceUnlockLogon = Interactive logon: Require Domain Controller authentication to unlock workstation | b
+%P\ScForceOption = Interactive logon: Require Windows Hello for Business or smart card | b
+%W\ScRemoveOption = Interactive logon: Smart card removal behavior | 0=No Action;1=Lock Workstation;2=Force Logoff;3=Disconnect if a remote Remote Desktop Services session
+%C\Services\LanmanWorkstation\Parameters\RequireSecuritySignature = Microsoft network client: Digitally sign communications (always) | b
+%C\Services\LanmanWorkstation\Parameters\EnableSecuritySignature = Microsoft network client: Digitally sign communications (if server agrees) | b
+%C\Services\LanmanWorkstation\Parameters\EnablePlainTextPassword = Microsoft network client: Send unencrypted password to third-party SMB servers | b
+%S\AutoDisconnect = Microsoft network server: Amount of idle time required before suspending session
+%S\RequireSecuritySignature = Microsoft network server: Digitally sign communications (always) | b
+%S\EnableSecuritySignature = Microsoft network server: Digitally sign communications (if client agrees) | b
+%S\EnableForcedLogOff = Microsoft network server: Disconnect clients when logon hours expire | b
+%S\SmbServerNameHardeningLevel = Microsoft network server: Server SPN target name validation level | 0=Off;1=Accept if provided by client;2=Required from client
+%L\RestrictAnonymousSAM = Network access: Do not allow anonymous enumeration of SAM accounts | b
+%L\RestrictAnonymous = Network access: Do not allow anonymous enumeration of SAM accounts and shares | b
+%L\DisableDomainCreds = Network access: Do not allow storage of passwords and credentials for network authentication | b
+%L\EveryoneIncludesAnonymous = Network access: Let Everyone permissions apply to anonymous users | b
+%S\NullSessionPipes = Network access: Named Pipes that can be accessed anonymously
+%S\NullSessionShares = Network access: Shares that can be accessed anonymously
+%S\RestrictNullSessAccess = Network access: Restrict anonymous access to Named Pipes and Shares | b
+%C\Control\SecurePipeServers\Winreg\AllowedExactPaths\Machine = Network access: Remotely accessible registry paths
+%C\Control\SecurePipeServers\Winreg\AllowedPaths\Machine = Network access: Remotely accessible registry paths and sub-paths
+%L\RestrictRemoteSAM = Network access: Restrict clients allowed to make remote calls to SAM
+%L\ForceGuest = Network access: Sharing and security model for local accounts | 0=Classic - local users authenticate as themselves;1=Guest only - local users authenticate as Guest
+%L\UseMachineId = Network security: Allow Local System to use computer identity for NTLM | b
+%L\MSV1_0\AllowNullSessionFallback = Network security: Allow LocalSystem NULL session fallback | b
+%L\pku2u\AllowOnlineID = Network security: Allow PKU2U authentication requests to this computer to use online identities | b
+%P\Kerberos\Parameters\SupportedEncryptionTypes = Network security: Configure encryption types allowed for Kerberos
+%L\NoLMHash = Network security: Do not store LAN Manager hash value on next password change | b
+%L\LmCompatibilityLevel = Network security: LAN Manager authentication level | 0=Send LM & NTLM responses;1=Send LM & NTLM - use NTLMv2 session security if negotiated;2=Send NTLM response only;3=Send NTLMv2 response only;4=Send NTLMv2 response only. Refuse LM;5=Send NTLMv2 response only. Refuse LM & NTLM
+%C\Services\LDAP\LDAPClientIntegrity = Network security: LDAP client signing requirements | 0=None;1=Negotiate signing;2=Require signing
+%L\MSV1_0\NTLMMinClientSec = Network security: Minimum session security for NTLM SSP based (including secure RPC) clients | 0=No minimum;524288=Require NTLMv2 session security;536870912=Require 128-bit encryption;537395200=Require NTLMv2 session security, Require 128-bit encryption
+%L\MSV1_0\NTLMMinServerSec = Network security: Minimum session security for NTLM SSP based (including secure RPC) servers | 0=No minimum;524288=Require NTLMv2 session security;536870912=Require 128-bit encryption;537395200=Require NTLMv2 session security, Require 128-bit encryption
+%L\MSV1_0\ClientAllowedNTLMServers = Network security: Restrict NTLM: Add remote server exceptions for NTLM authentication
+%N\DCAllowedNTLMServers = Network security: Restrict NTLM: Add server exceptions in this domain
+%L\MSV1_0\AuditReceivingNTLMTraffic = Network security: Restrict NTLM: Audit Incoming NTLM Traffic | 0=Disable;1=Enable auditing for domain accounts;2=Enable auditing for all accounts
+%N\AuditNTLMInDomain = Network security: Restrict NTLM: Audit NTLM authentication in this domain | 0=Disable;1=Enable for domain accounts to domain servers;3=Enable for domain accounts;5=Enable for domain servers;7=Enable all
+%L\MSV1_0\RestrictReceivingNTLMTraffic = Network security: Restrict NTLM: Incoming NTLM traffic | 0=Allow all;1=Deny all domain accounts;2=Deny all accounts
+%N\RestrictNTLMInDomain = Network security: Restrict NTLM: NTLM authentication in this domain | 0=Disable;1=Deny for domain accounts to domain servers;3=Deny for domain accounts;5=Deny for domain servers;7=Deny all
+%L\MSV1_0\RestrictSendingNTLMTraffic = Network security: Restrict NTLM: Outgoing NTLM traffic to remote servers | 0=Allow all;1=Audit all;2=Deny all
+MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Setup\RecoveryConsole\SecurityLevel = Recovery console: Allow automatic administrative logon | b
+MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Setup\RecoveryConsole\SetCommand = Recovery console: Allow floppy copy and access to all drives and all folders | b
+%P\ShutdownWithoutLogon = Shutdown: Allow system to be shut down without having to log on | b
+%M\Memory Management\ClearPageFileAtShutdown = Shutdown: Clear virtual memory pagefile | b
+MACHINE\Software\Policies\Microsoft\Cryptography\ForceKeyProtection = System cryptography: Force strong key protection for user keys stored on the computer | 0=User input is not required when new keys are stored and used;1=User is prompted when the key is first used;2=User must enter a password each time they use a key
+%L\FIPSAlgorithmPolicy\Enabled = System cryptography: Use FIPS compliant algorithms for encryption, hashing, and signing | b
+%L\FIPSAlgorithmPolicy = System cryptography: Use FIPS compliant algorithms for encryption, hashing, and signing | b
+%M\Kernel\ObCaseInsensitive = System objects: Require case insensitivity for non-Windows subsystems | b
+%M\ProtectionMode = System objects: Strengthen default permissions of internal system objects (e.g. Symbolic Links) | b
+%M\SubSystems\optional = System settings: Optional subsystems
+MACHINE\Software\Policies\Microsoft\Windows\Safer\CodeIdentifiers\AuthenticodeEnabled = System settings: Use Certificate Rules on Windows Executables for Software Restriction Policies | b
+%P\FilterAdministratorToken = User Account Control: Admin Approval Mode for the Built-in Administrator account | b
+%P\EnableUIADesktopToggle = User Account Control: Allow UIAccess applications to prompt for elevation without using the secure desktop | b
+%P\ConsentPromptBehaviorAdmin = User Account Control: Behavior of the elevation prompt for administrators in Admin Approval Mode | 0=Elevate without prompting;1=Prompt for credentials on the secure desktop;2=Prompt for consent on the secure desktop;3=Prompt for credentials;4=Prompt for consent;5=Prompt for consent for non-Windows binaries
+%P\ConsentPromptBehaviorUser = User Account Control: Behavior of the elevation prompt for standard users | 0=Automatically deny elevation requests;1=Prompt for credentials on the secure desktop;3=Prompt for credentials
+%P\EnableInstallerDetection = User Account Control: Detect application installations and prompt for elevation | b
+%P\ValidateAdminCodeSignatures = User Account Control: Only elevate executables that are signed and validated | b
+%P\EnableSecureUIAPaths = User Account Control: Only elevate UIAccess applications that are installed in secure locations | b
+%P\EnableLUA = User Account Control: Run all administrators in Admin Approval Mode | b
+%P\PromptOnSecureDesktop = User Account Control: Switch to the secure desktop when prompting for elevation | b
+%P\EnableVirtualization = User Account Control: Virtualize file and registry write failures to per-user locations | b
+'@
+    $script:SecurityOptions = $null
+
+    function Resolve-IndirectString([string]$Text) {
+        # «@wsecedit.dll,-59001» -> tekst z zasobów systemu w języku Windows; pusty, gdy się nie uda
+        if ($Text -notlike '@*') { return $Text }
+        try {
+            if (-not ('GpoExplorer.Shell' -as [type])) {
+                Add-Type -Namespace GpoExplorer -Name Shell -MemberDefinition '[System.Runtime.InteropServices.DllImport("shlwapi.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int SHLoadIndirectString(string source, System.Text.StringBuilder buffer, int size, System.IntPtr reserved);'
+            }
+            $sb = New-Object System.Text.StringBuilder 1024
+            if ([GpoExplorer.Shell]::SHLoadIndirectString($Text, $sb, $sb.Capacity, [IntPtr]::Zero) -eq 0) { return $sb.ToString() }
+        }
+        catch { Write-Verbose $_.Exception.Message }
+        return ''
+    }
+
+    function Initialize-SecurityOptions {
+        $c = 'MACHINE\System\CurrentControlSet'
+        $short = @{ '%C' = $c; '%L' = "$c\Control\Lsa"; '%N' = "$c\Services\Netlogon\Parameters"; '%S' = "$c\Services\LanManServer\Parameters"; '%M' = "$c\Control\Session Manager"
+            '%P' = 'MACHINE\Software\Microsoft\Windows\CurrentVersion\Policies\System'; '%W' = 'MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
+        }
+        $all = @{}
+        foreach ($line in $script:SecurityOptionTable -split "`r?`n") {
+            if ($line -notmatch '^(.+?) = (.+?)(?: \| (.+))?$') { continue }
+            $path = $Matches[1]; $name = $Matches[2]; $kind = $Matches[3]
+            if ($short.ContainsKey($path.Substring(0, 2))) { $path = $short[$path.Substring(0, 2)] + $path.Substring(2) }
+            $o = @{ Name = $name; English = $name; Bool = ($kind -eq 'b'); Choices = @{} }
+            if ($kind -and $kind -ne 'b') { foreach ($p in $kind -split ';') { $i = $p.IndexOf('='); $o.Choices[$p.Substring(0, $i)] = $p.Substring($i + 1) } }
+            $all[$path.ToLowerInvariant()] = $o
+        }
+        if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
+            try {
+                $root = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\SeCEdit\Reg Values')
+                if ($root) {
+                    foreach ($sub in $root.GetSubKeyNames()) {
+                        $k = $root.OpenSubKey($sub)
+                        $name = Resolve-IndirectString ([string]$k.GetValue('DisplayName'))
+                        if ($name) {
+                            $path = ($sub -replace '/', '\').ToLowerInvariant()
+                            if (-not $all.ContainsKey($path)) { $all[$path] = @{ Name = $name; English = ''; Bool = $false; Choices = @{} } }
+                            $all[$path].Name = $name
+                            if ([string]$k.GetValue('DisplayType') -eq '0') { $all[$path].Bool = $true }
+                            foreach ($p in @($k.GetValue('DisplayChoices'))) {
+                                if ([string]$p -match '^([^|]+)\|(.+)$') { $value = $Matches[1]; $t = Resolve-IndirectString $Matches[2]; if ($t) { $all[$path].Choices[$value] = $t } }
+                            }
+                        }
+                        $k.Close()
+                    }
+                    $root.Close()
+                }
+            }
+            catch { Write-Verbose "Nazwy opcji zabezpieczeń: $($_.Exception.Message)" }
+        }
+        $script:SecurityOptions = $all
+    }
+
+    function New-SecurityOptionSetting([string]$Path, [string]$Data, [string]$Raw) {
+        if (-not $script:SecurityOptions) { Initialize-SecurityOptions }
+        $root = 'Ustawienia zabezpieczeń / Opcje zabezpieczeń'
+        $o = $script:SecurityOptions[$Path.ToLowerInvariant()]
+        if (-not $o) { return New-Setting 'Komputer' $root $Path 'Zdefiniowano' $Data $Raw 'Brak pełnej nazwy tej opcji – pokazana ścieżka rejestru.' }
+        $value = $Data
+        if ($o.Choices.ContainsKey($Data)) { $value = '{0} ({1})' -f $o.Choices[$Data], $Data }
+        elseif ($o.Bool -and $Data -in '0', '1') { $value = if ($Data -eq '1') { 'Włączone' } else { 'Wyłączone' } }
+        # Nazwa angielska zostaje w opisie, żeby szukanie działało w obu językach
+        $explain = if ($o.English -and $o.English -ne $o.Name) { "Nazwa angielska: $($o.English)" } else { '' }
+        return New-Setting 'Komputer' $root $o.Name 'Zdefiniowano' $value $Raw $explain
+    }
+    #endregion
 
     function ConvertFrom-GptTmpl([string]$Path) {
         $S = 'Komputer'; $root = 'Ustawienia zabezpieczeń'
@@ -756,11 +975,11 @@ $script:EngineSource = {
                         New-Setting $S "$root / $cat" $label 'Zdefiniowano' $v $raw; break
                     }
                     'Kerberos Policy' { New-Setting $S "$root / Zasady Kerberos" $label 'Zdefiniowano' $v $raw; break }
-                    'Event Audit' { New-Setting $S "$root / Zasady inspekcji" $n 'Zdefiniowano' $(if ($auditText.ContainsKey($v)) { $auditText[$v] } else { $v }) $raw; break }
+                    'Event Audit' { New-Setting $S "$root / Zasady inspekcji" $label 'Zdefiniowano' $(if ($auditText.ContainsKey($v)) { $auditText[$v] } else { $v }) $raw; break }
                     'Privilege Rights' { New-Setting $S "$root / Przypisywanie praw użytkownika" $(if ($label -ne $n) { "$label ($n)" } else { $n }) 'Zdefiniowano' $(if ($v) { Resolve-SidList $v } else { '(nikt)' }) $raw; break }
                     'Registry Values' {
                         $d = $v; if ($v -match '(?s)^(\d+),(.*)$') { $d = $Matches[2].Trim('"') }
-                        New-Setting $S "$root / Opcje zabezpieczeń (rejestr)" (($n -split '\\')[-1]) 'Zdefiniowano' $d $raw; break
+                        New-SecurityOptionSetting $n $d $raw; break
                     }
                     'Group Membership' {
                         $kind = if ($n -like '*__Memberof') { 'jest członkiem' } else { 'członkowie' }
@@ -1012,7 +1231,7 @@ $script:EngineSource = {
         }
     }
 
-    function Get-SettingSearchText($S) { return ($S.Scope, $S.Category, $S.Name, $S.State, $S.Value, $S.Raw) -join ' ' }
+    function Get-SettingSearchText($S) { return ($S.Scope, $S.Category, $S.Name, $S.State, $S.Value, $S.Raw, $(if ($S.Explain -like 'Nazwa angielska:*') { $S.Explain })) -join ' ' }
 
     function Test-TextMatch([string]$Text, [string]$Query) {
         # Wszystkie słowa muszą wystąpić; słowo z minusem wyklucza
@@ -2060,6 +2279,7 @@ $script:Views = [ordered]@{
     compare  = @{ Ws = 'gpo'; Group = 'TECHNICZNE'; Title = 'Porównaj z innym'; Icon = 'E8AB'; Columns = [ordered]@{ 'Wynik' = 120; 'Część' = 90; 'Ustawienie' = 210; 'Pierwszy' = 0; 'Drugi' = 0 } }
     all      = @{ Ws = 'domain'; Group = 'PRZEGLĄD'; Title = 'Wszystkie GPO'; Icon = 'E8FD'; Columns = [ordered]@{ 'Nazwa' = 0; 'GUID' = 290; 'Stan' = 190; 'Linki' = 65; 'Wersja K' = 80; 'Wersja U' = 80; 'Utworzono' = 135; 'Zmieniono' = 135 } }
     search   = @{ Ws = 'domain'; Group = 'WYSZUKIWANIE'; Title = 'Szukaj w ustawieniach'; Icon = 'E721'; Columns = [ordered]@{ 'GPO' = 240; 'Część' = 95; 'Ustawienie' = 290; 'Stan' = 110; 'Wartość' = 0 } }
+    catalog  = @{ Ws = 'domain'; Group = 'WYSZUKIWANIE'; Title = 'Zasady ADMX'; Icon = 'E8F1'; Columns = [ordered]@{ 'Zasada' = 0; 'Część' = 95; 'Stan' = 140; 'Ustawiają GPO' = 0; 'Kategoria' = 0 } }
     audit    = @{ Ws = 'domain'; Group = 'KONTROLA'; Title = 'Kontrola wszystkich'; Icon = 'E9D9'; Columns = [ordered]@{ 'Ocena' = 90; 'GPO' = 240; 'Problem' = 0; 'Zalecenie' = 0 } }
 }
 $script:ColumnTypes = @{ 'Kolejność' = [int]; 'Rozmiar' = [long]; 'Ustawienia' = [int]; 'Linki' = [int]; 'Wersja K' = [int]; 'Wersja U' = [int]; 'Zmieniono' = [datetime]; 'Utworzono' = [datetime] }
@@ -2090,6 +2310,19 @@ function Get-ViewRows([string]$Key) {
             foreach ($x in $script:State.List) { @{ 'Nazwa' = $x.Name; 'GUID' = $x.Guid; 'Stan' = $x.Status; 'Linki' = $x.Links.Count; 'Wersja K' = $x.ComputerVersion; 'Wersja U' = $x.UserVersion; 'Utworzono' = $x.Created; 'Zmieniono' = $x.Changed; '__guid' = $x.Guid; '__folder' = $x.Folder; '__flag' = $(if (($x.Flags -band 3) -eq 3) { 'muted' } elseif ($x.Source -eq 'AD' -and -not $x.Links.Count) { 'warn' }) } }
         }
         'search' { foreach ($h in @($script:State.Search)) { if ($h) { @{ 'GPO' = $h.Gpo; 'Część' = $h.Setting.Scope; 'Ustawienie' = $h.Setting.Name; 'Stan' = $h.Setting.State; 'Wartość' = $h.Setting.Value; '__guid' = $h.Guid; '__folder' = $h.Folder; '__detail' = "GPO: $($h.Gpo)`n`n" + (Format-SettingDetail $h.Setting) } } } }
+        'catalog' {
+            foreach ($p in @($script:State.Catalog)) {
+                if (-not $p) { continue }
+                $by = @($p.Gpos)
+                $folders = @($by | ForEach-Object { $_.Folder } | Select-Object -Unique)
+                $detail = "$($p.Name)`n`nStan: $($p.State)`nMiejsce: $($p.Scope) / $($p.Category)"
+                foreach ($b in $by) { $detail += "`n`n$($b.Gpo) {$($b.Guid)}`n$($b.State)$(if ($b.Value) { "`n$($b.Value)" })" }
+                $detail += "`n`nRejestr:`n$($p.Registry)`n`nSzablon: $($p.File)$(if ($p.Explain) { "`n`nWyjaśnienie:`n$($p.Explain)" })"
+                @{ 'Zasada' = $p.Name; 'Część' = $p.Scope; 'Stan' = $p.State; 'Ustawiają GPO' = (@($by | ForEach-Object { "$($_.Gpo): $($_.State)" }) -join "`n"); 'Kategoria' = $p.Category
+                    '__detail' = $detail; '__folder' = $(if ($folders.Count -eq 1) { $folders[0] }); '__flag' = $(if (-not $by.Count) { 'muted' })
+                }
+            }
+        }
         'audit' { foreach ($h in @($script:State.Scan)) { if ($h) { @{ 'Ocena' = $h.Issue.Severity; 'GPO' = $h.Gpo; 'Problem' = $h.Issue.Problem; 'Zalecenie' = $h.Issue.Hint; '__guid' = $h.Guid; '__folder' = $h.Folder; '__flag' = (Get-SeverityFlag $h.Issue.Severity) } } } }
     }
     if (-not $g) { return }
@@ -2197,18 +2430,19 @@ function Show-View([string]$Key) {
     }
     else {
         $u.hdrTitle.Text = $v.Title
-        $u.hdrDesc.Text = switch ($Key) { 'all' { 'Dwuklik otwiera GPO. Żółty – bez linków, szary – wyłączony.' } 'search' { 'Szuka w nazwach, wartościach, kluczach rejestru i ścieżkach ustawień we wszystkich GPO z listy.' } 'audit' { 'Kontrola każdego GPO: SYSVOL, linki, uprawnienia, hasła w preferencjach.' } }
+        $u.hdrDesc.Text = switch ($Key) { 'all' { 'Dwuklik otwiera GPO. Żółty – bez linków, szary – wyłączony.' } 'catalog' { 'Każda zasada z szablonów, także nieskonfigurowana, z listą GPO, które ją ustawiają. Puste pole pokazuje wszystkie.' } 'search' { 'Szuka w nazwach, wartościach, kluczach rejestru i ścieżkach ustawień we wszystkich GPO z listy.' } 'audit' { 'Kontrola każdego GPO: SYSVOL, linki, uprawnienia, hasła w preferencjach.' } }
         $u.hdrChip.Text = 'Cała domena'
     }
     $onGpo = if ($v.Ws -eq 'gpo' -and $g) { 'Visible' } else { 'Collapsed' }
     $u.btnReport.Visibility = $onGpo; $u.btnCopyGuid.Visibility = $onGpo
 
-    $u.paramsCard.Visibility = if ($Key -in 'compare', 'search', 'audit') { 'Visible' } else { 'Collapsed' }
-    $u.paramText.Visibility = if ($Key -eq 'search') { 'Visible' } else { 'Collapsed' }
+    $u.paramsCard.Visibility = if ($Key -in 'compare', 'search', 'catalog', 'audit') { 'Visible' } else { 'Collapsed' }
+    $u.paramText.Visibility = if ($Key -in 'search', 'catalog') { 'Visible' } else { 'Collapsed' }
     $u.paramCombo.Visibility = if ($Key -eq 'compare') { 'Visible' } else { 'Collapsed' }
     switch ($Key) {
         'compare' { $u.paramLabel.Text = 'Drugi GPO'; $u.paramButton.Content = 'Porównaj'; $u.paramCombo.ItemsSource = @($script:State.List | Where-Object { -not $g -or $_.Folder -ne $g.Folder }) }
         'search' { $u.paramLabel.Text = 'Szukany tekst'; $u.paramText.Tag = 'np. WindowsUpdate, \\serwer\udział, SeDebugPrivilege, -słowo wyklucza'; $u.paramButton.Content = 'Szukaj' }
+        'catalog' { $u.paramLabel.Text = 'Nazwa zasady'; $u.paramText.Tag = 'np. automatyczne aktualizacje, AUOptions, Windows Update'; $u.paramButton.Content = 'Szukaj' }
         'audit' { $u.paramLabel.Text = "Sprawdzane GPO: $($script:State.List.Count)"; $u.paramButton.Content = 'Sprawdź wszystkie' }
     }
     Update-Stats
@@ -2219,7 +2453,7 @@ function Show-View([string]$Key) {
 
     $u.emptyIcon.Text = Get-Glyph $v.Icon
     $u.emptyText.Text = switch ($Key) {
-        'all' { 'Lista GPO jest pusta' } 'search' { 'Wpisz tekst i naciśnij «Szukaj»' } 'audit' { 'Naciśnij «Sprawdź wszystkie»' }
+        'all' { 'Lista GPO jest pusta' } { $_ -in 'search', 'catalog' } { 'Wpisz tekst i naciśnij «Szukaj»' } 'audit' { 'Naciśnij «Sprawdź wszystkie»' }
         default { if (-not $g) { 'Nie wybrano GPO' } elseif ($Key -eq 'compare') { 'Wybierz drugi GPO i naciśnij «Porównaj»' } elseif ($Key -eq 'issues') { 'Nie wykryto problemów' } elseif ($g.Source -ne 'AD' -and $Key -in 'links', 'perms') { 'Tych danych nie ma w plikach – są tylko w Active Directory' } else { 'Brak danych' } }
     }
     $u.FilterLock = $true; $u.filterBox.Text = ''; $u.FilterLock = $false
@@ -2323,7 +2557,7 @@ function Update-GpoList {
 
 function Import-GpoListUi {
     # Lista z domeny
-    $script:State.Offline = ''; $script:State.Scan = $null; $script:State.Search = $null
+    $script:State.Offline = ''; $script:State.Catalog = $null; $script:State.Scan = $null; $script:State.Search = $null
     Start-UiJob -Title 'Wczytywanie listy GPO' -Arguments @{ Domain = $script:Settings.Domain; Server = $script:Settings.Server; Admx = $script:Settings.AdmxPath } -Code @'
 param($a)
 $script:AdmxPath = $a.Admx; $script:AdmxLanguage = ''; $script:Admx = $null; $global:Details = @{}
@@ -2339,7 +2573,7 @@ $c = Connect-GpoDomain -Domain $a.Domain -Server $a.Server
 }
 
 function Open-OfflineUi([string]$Path) {
-    $script:State.Scan = $null; $script:State.Search = $null
+    $script:State.Catalog = $null; $script:State.Scan = $null; $script:State.Search = $null
     Start-UiJob -Title 'Odczyt folderu' -Arguments @{ Path = $Path; Admx = $script:Settings.AdmxPath } -Code @'
 param($a)
 $script:AdmxPath = $a.Admx; $script:AdmxLanguage = ''; $global:Details = @{}
@@ -2402,30 +2636,46 @@ function Search-GpoUi {
 function Open-RowGpo {
     # Dwuklik w widokach domeny
     $row = $script:UI.grid.SelectedItem
-    if (-not $row -or -not [string]$row['__folder']) { return }
+    if (-not $row) { return }
+    if (-not [string]$row['__folder']) {
+        if ($script:State.View -eq 'catalog') { Show-Toast $(if ([string]$row['Ustawiają GPO']) { 'Tę zasadę ustawia kilka GPO – ich nazwy są w szczegółach wiersza.' } else { 'Żaden odczytany GPO nie ustawia tej zasady.' }) 'info' }
+        return
+    }
     $folder = [string]$row['__folder']
     $g = @($script:State.List | Where-Object { $_.Folder -eq $folder })
     if (-not $g.Count) { return }
-    if ($script:State.View -eq 'search') { $script:State.View = 'settings' } elseif ($script:State.View -eq 'audit') { $script:State.View = 'issues' }
+    if ($script:State.View -in 'search', 'catalog') { $script:State.View = 'settings' } elseif ($script:State.View -eq 'audit') { $script:State.View = 'issues' }
     Open-GpoUi $g[0]
 }
 
 function Start-DomainScan([string]$Mode, [string]$Text = '') {
-    if (-not $script:State.List.Count) { Show-Toast 'Najpierw wczytaj listę GPO.' 'warn'; return }
+    if (-not $script:State.List.Count -and $Mode -ne 'catalog') { Show-Toast 'Najpierw wczytaj listę GPO.' 'warn'; return }
     $list = @($script:State.List | ForEach-Object { @{ Name = $_.Name; Guid = $_.Guid; Folder = $_.Folder } })
-    Start-UiJob -Title 'Skan wszystkich GPO' -Arguments @{ List = $list; Mode = $Mode; Text = $Text; Offline = [bool]$script:State.Offline } -Code ("param(`$a)`n" + $script:DetailCode + @'
+    Start-UiJob -Title 'Skan wszystkich GPO' -Arguments @{ List = $list; Mode = $Mode; Text = $Text; Offline = [bool]$script:State.Offline; Admx = $script:Settings.AdmxPath } -Code ("param(`$a)`n" + $script:DetailCode + @'
 
-$n = 0; $rows = New-Object System.Collections.ArrayList; $failed = New-Object System.Collections.ArrayList
+if ($a.Mode -eq 'catalog') {
+    Import-AdmxIndex -Path $a.Admx
+    if (-not $script:Admx.Policies.Count) { throw 'Nie znaleziono szablonów ADMX. Wskaż ich folder w ustawieniach połączenia (ikona koła zębatego).' }
+}
+$n = 0; $gpoRead = New-Object System.Collections.ArrayList; $rows = New-Object System.Collections.ArrayList; $failed = New-Object System.Collections.ArrayList
 foreach ($g in $a.List) {
     if ($GpoSync.Cancel) { break }
     $n++
     try {
         $d = Get-CachedDetail $g.Guid $g.Folder $a.Offline
-        if ($a.Mode -eq 'search') { foreach ($s in $d.Settings) { if (Test-TextMatch (Get-SettingSearchText $s) $a.Text) { [void]$rows.Add([pscustomobject]@{ Gpo = $d.Name; Guid = $g.Guid; Folder = $g.Folder; Setting = $s }) } } }
+        if ($a.Mode -eq 'catalog') { [void]$gpoRead.Add($d) }
+        elseif ($a.Mode -eq 'search') { foreach ($s in $d.Settings) { if (Test-TextMatch (Get-SettingSearchText $s) $a.Text) { [void]$rows.Add([pscustomobject]@{ Gpo = $d.Name; Guid = $g.Guid; Folder = $g.Folder; Setting = $s }) } } }
         else { foreach ($i in $d.Issues) { [void]$rows.Add([pscustomobject]@{ Gpo = $d.Name; Guid = $g.Guid; Folder = $g.Folder; Issue = $i }) } }
     }
     catch { [void]$failed.Add("$($g.Name): $($_.Exception.Message)") }
     Set-EngineStatus "Skan GPO $n z $($a.List.Count): $($g.Name)"
+}
+if ($a.Mode -eq 'catalog') {
+    # GPO z nieczytelnym plikiem też oznacza niepewny wynik: brak zasady na liście nie dowodzi, że jej nie ma
+    $bad = @($gpoRead | Where-Object { @($_.Files | Where-Object { $_.Status -eq 'Błąd odczytu' }).Count -or @($_.Issues | Where-Object { $_.Problem -like '*SYSVOL jest niedostępny*' -or $_.Problem -like 'Brak folderu GPO*' }).Count })
+    foreach ($d in $bad) { [void]$failed.Add("$($d.Name): nie wszystkie pliki udało się odczytać") }
+    $all = $a.List.Count -and $n -eq $a.List.Count -and -not $failed.Count
+    foreach ($p in @(Find-AdmxPolicy -Text $a.Text -Details $gpoRead -Complete $all | Sort-Object Name, Scope)) { [void]$rows.Add($p) }
 }
 [pscustomobject]@{ Mode = $a.Mode; Text = $a.Text; Rows = $rows.ToArray(); Failed = $failed.ToArray(); Done = $n; Total = $a.List.Count }
 '@) -OnDone {
@@ -2433,10 +2683,11 @@ foreach ($g in $a.List) {
         $r = $o[0]
         $rank = @{ 'Wysokie' = 0; 'Średnie' = 1; 'Niskie' = 2 }
         if ($r.Mode -eq 'search') { $script:State.Search = @($r.Rows); Show-View 'search'; $script:UI.paramText.Text = $r.Text }
+        elseif ($r.Mode -eq 'catalog') { $script:State.Catalog = @($r.Rows); Show-View 'catalog'; $script:UI.paramText.Text = $r.Text }
         else { $script:State.Scan = @($r.Rows | Sort-Object { $rank[$_.Issue.Severity] }, Gpo); Show-View 'audit' }
-        if (-not @($r.Rows).Count) { $script:UI.emptyText.Text = if ($r.Mode -eq 'search') { 'Żadne ustawienie nie pasuje' } else { 'Nie wykryto problemów' } }
+        if (-not @($r.Rows).Count) { $script:UI.emptyText.Text = if ($r.Mode -eq 'search') { 'Żadne ustawienie nie pasuje' } elseif ($r.Mode -eq 'catalog') { 'Żadna zasada nie pasuje' } else { 'Nie wykryto problemów' } }
         foreach ($f in $r.Failed) { Write-UiLog 'ERROR' $f }
-        $note = if ($r.Done -lt $r.Total) { "Przerwano po $($r.Done) z $($r.Total) GPO – wynik niepełny" } elseif (@($r.Failed).Count) { "Nie odczytano GPO: $(@($r.Failed).Count) (szczegóły w dzienniku)" } else { "Sprawdzono GPO: $($r.Done)" }
+        $note = if ($r.Done -lt $r.Total) { "Przerwano po $($r.Done) z $($r.Total) GPO – wynik niepełny" } elseif (@($r.Failed).Count) { "GPO z błędami odczytu: $(@($r.Failed).Count) (szczegóły w dzienniku)" } else { "Sprawdzono GPO: $($r.Done)" }
         $script:UI.resultHint.Text = $note
         Write-UiLog $(if ($r.Done -lt $r.Total -or @($r.Failed).Count) { 'WARN' } else { 'OK' }) "$note. Wyniki: $(@($r.Rows).Count)."
     }
@@ -2734,6 +2985,7 @@ function New-MainWindow {
 function Invoke-ViewAction {
     switch ($script:State.View) {
         'search' { $t = $script:UI.paramText.Text.Trim(); if ($t) { Start-DomainScan 'search' $t } else { Show-Toast 'Wpisz szukany tekst.' 'warn' } }
+        'catalog' { Start-DomainScan 'catalog' $script:UI.paramText.Text.Trim() }
         'audit' { Start-DomainScan 'audit' }
         'compare' { Start-CompareUi }
     }
@@ -2895,6 +3147,20 @@ function Invoke-GpoConsole {
         Write-Progress -Activity 'Przeszukiwanie GPO' -Completed
         return
     }
+    if ($FindPolicy) {
+        Import-AdmxIndex -Path $AdmxPath
+        if (-not $script:Admx.Policies.Count) { throw 'Nie znaleziono szablonów ADMX. Podaj ich folder w parametrze -AdmxPath.' }
+        $complete = $true
+        $details = @(foreach ($g in $all) {
+                Write-Progress -Activity 'Odczyt GPO' -Status $g.Name
+                try { $d = & $read $g } catch { Write-Warning "$($g.Name): $($_.Exception.Message)"; $complete = $false; continue }
+                if (-not @($d.Files).Count -or @($d.Files | Where-Object { $_.Status -eq 'Błąd odczytu' }).Count) { Write-Warning "$($g.Name): nie wszystkie pliki udało się odczytać"; $complete = $false }
+                $d
+            })
+        Write-Progress -Activity 'Odczyt GPO' -Completed
+        Find-AdmxPolicy -Text $FindPolicy -Details $details -Complete $complete | Sort-Object Name, Scope | Select-Object Name, Scope, State, @{ n = 'Gpo'; e = { @($_.Gpos | ForEach-Object { "$($_.Gpo): $($_.State)" }) -join '; ' } }, Category, Registry
+        return
+    }
     $hit = if ($Identity) { @(Find-Gpo -Identity $Identity -List $all) } else { $all }
     if (-not $hit.Count) {
         if (-not $Identity) { throw "W folderze nie ma GPO: $Path" }
@@ -2919,7 +3185,7 @@ function Invoke-GpoConsole {
 #region Uruchomienie
 . $script:EngineSource
 
-if (-not $Gui -and ($Identity -or $List -or $Find -or $Path -or $HtmlReport -or $JsonReport -or $PassThru)) {
+if (-not $Gui -and ($Identity -or $List -or $Find -or $FindPolicy -or $Path -or $HtmlReport -or $JsonReport -or $PassThru)) {
     Invoke-GpoConsole
     return
 }
